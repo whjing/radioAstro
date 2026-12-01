@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "radioastro"
+version = "0.2.0"
+description = "Radio astronomy tools for coordinates, FITS images, spectra and polarization"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Wenhui Jing"}]
+license = {file = "LICENSE"}
+dependencies = ["numpy", "astropy", "pandas", "sympy", "matplotlib", "astroquery"]
+
+[project.optional-dependencies]
+analysis = ["scipy", "reproject", "radio-beam", "tqdm", "regions", "pyregion", "astropy-healpix", "emcee"]
+mosaic = ["MontagePy"]
+
+[project.urls]
+Repository = "https://github.com/whjing/radioAstro"
+
+[project.scripts]
+trans_coord = "radioastro.trans_coord:cli"
+load_skyview = "radioastro.load_skyview:cli"
+plot_mw_dist = "radioastro.plot_mw_dist:cli"
+spec_flux = "radioastro.spec_flux:cli"
+montage = "radioastro.montage:cli"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["radioastro"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+radioastro = ["resources/*.txt", "resources/*.jpg"]
