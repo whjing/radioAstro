@@ -11,7 +11,8 @@ def ensure_hdu(input_data: Union[str, Path, fits.PrimaryHDU, fits.HDUList]) -> f
         if not os.path.exists(input_data):
             raise FileNotFoundError(f"找不到文件: {input_data}")
         # 如果是路径，读取并返回第一个 HDU
-        return fits.open(input_data)[0].copy() 
+        with fits.open(input_data) as hdul:
+            return hdul[0].copy()
     
     elif isinstance(input_data, fits.HDUList):
         # 如果传入的是 HDUList，默认操作第一个扩展

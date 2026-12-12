@@ -13,13 +13,18 @@ license = {file = "LICENSE"}
 dependencies = ["numpy", "astropy", "pandas", "sympy", "matplotlib", "astroquery"]
 
 [project.optional-dependencies]
-analysis = ["scipy", "reproject", "radio-beam", "tqdm", "regions", "pyregion", "astropy-healpix", "emcee"]
-mosaic = ["MontagePy"]
+analysis = ["scipy", "reproject", "radio-beam", "tqdm", "regions", "pyregion", "astropy-healpix", "emcee", "PyYAML"]
+mosaic = [
+    "MontagePy==2.2.0; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version == '3.11'",
+    "MontagePy; sys_platform != 'darwin' or platform_machine != 'arm64' or python_version != '3.11'",
+]
+rm = ["RM-Tools", "PyYAML", "scipy", "reproject", "radio-beam", "tqdm"]
 
 [project.urls]
 Repository = "https://github.com/whjing/radioAstro"
 
 [project.scripts]
+radioastro = "radioastro.cli:main"
 trans_coord = "radioastro.trans_coord:cli"
 load_skyview = "radioastro.load_skyview:cli"
 plot_mw_dist = "radioastro.plot_mw_dist:cli"

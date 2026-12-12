@@ -11,8 +11,7 @@ def convert_K2Jy(file_K, TB_S, file_Jy, bmaj=None, bmin=None, bpa=None):
 
     data_Jy = data_k / TB_S
     hdr_new = hdr_o.copy()
-    if bmaj is not None or bmin is not None or bpa is not None:
-        hdr_new = update_beam(hdr_new, bmaj, bmin, bpa, bunit='Jy/beam')
+    hdr_new = update_beam(hdr_new, bmaj, bmin, bpa, bunit='Jy/beam')
     pf.writeto(file_Jy, data_Jy, hdr_new, overwrite=True)
     return data_Jy, hdr_new
 

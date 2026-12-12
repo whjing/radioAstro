@@ -10,7 +10,10 @@ from reproject import reproject_interp
 
 from scipy.stats import linregress
 # from pol_tools import 
-from radioastro.pol_tools import *
+from astropy import units as u
+from radio_beam import Beam
+from reproject.mosaicking import find_optimal_celestial_wcs
+from .image import do_regrid, smooth_and_regrid
 
 
 
@@ -50,6 +53,8 @@ def load_region_mask(region_file, hdr, shape):
 def format_data(file1, file2, file_temp, hpbw1, hpbw2, target_pix = None, units=None):
     # 1. 确定统一的模板 Header 和 Grid
     # 通常我们以 file_temp 为准，或者以分辨率较低的那个文件为准
+    if file_temp is None:
+        file_temp = file1
     hdr_temp = pf.getheader(file_temp)
     # 获取模板的形状，用于后续 Mask 生成 (注意：fits shape 是 (y, x), naxis2, naxis1)
     # 为了安全，最好直接读取一次模板数据获取 shape，或者解析 header
@@ -66,78 +71,27 @@ def format_data(file1, file2, file_temp, hpbw1, hpbw2, target_pix = None, units=
         header1 = h1.header
         header2 = h2.header
 
-    d1_final = None
-    d2_final = None
+    def prepare(data, header, width, target):
+        if width is None or target is None or width == target:
+            return do_regrid(data, header, hdr_temp)[0]
+        # Numeric legacy HPBWs are in arcseconds. Quantities carry their own units.
+        source = Beam(u.Quantity(width, u.arcsec))
+        destination = Beam(u.Quantity(target, u.arcsec))
+        plane = pf.PrimaryHDU(data, source.attach_to_header(header.copy()))
+        result = smooth_and_regrid(plane, destination, template_hdu=file_temp,
+                                   units=units or header.get("BUNIT", ""))
+        return np.squeeze(result.data)
 
-    # 3. 处理分辨率 (HPBW) 和 网格 (Regrid)
-    # 逻辑：即使 HPBW 相同，也需要确保两个图都 Regrid 到同一个模板网格上
-    
-    if hpbw1 is not None and hpbw2 is not None and hpbw1 > hpbw2:
-        # File 1 比较糊（波束大）。
-        # 动作：File 2 需要平滑到 HPBW1，并且 Regrid 到模板。
-        # File 1 只需要 Regrid 到模板（如果它本身不是模板）。
-        print(f"Smoothing File 2 ({hpbw2}) to match File 1 ({hpbw1})...")
-        
-        # 处理 d2: 平滑 + Regrid
-        d2_final, _ = smooth_and_regrid_fits(
-            file2, 
-            target_res=hpbw1,       # 目标分辨率是较大的那个
-            current_res_manual=hpbw2, 
-            template_file=file_temp, 
-            units=units , plot=False
-        )
-        
-        # 处理 d1: 仅 Regrid (如果需要)
-        # 如果 file1 就是 file_temp，且不需要平滑，直接用原数据
-        if file1 == file_temp and d1_raw.shape == target_shape:
-            print(f"{file1} is already on the template grid. No regridding needed.")
-            d1_final = d1_raw
-        else:
-            d1_final, _ = do_regrid(d1_raw, header1, hdr_temp)
-
-    elif hpbw2 is not None and hpbw1 is not None and hpbw2 > hpbw1:
-        # File 2 比较糊。
-        # 动作：File 1 需要平滑到 HPBW2，并且 Regrid 到模板。
-        print(f"Smoothing File 1 ({hpbw1}) to match File 2 ({hpbw2})...")
-        
-        # 处理 d1: 平滑 + Regrid
-        d1_final, _ = smooth_and_regrid_fits(
-            file1, 
-            target_res=hpbw2,       # 目标分辨率是较大的那个
-            current_res_manual=hpbw1, 
-            template_file=file_temp, 
-            units=units, plot=False
-        )
-        
-        # 处理 d2: 仅 Regrid
-        if file2 == file_temp and d2_raw.shape == target_shape:
-            d2_final = d2_raw
-        else:
-            d2_final, _ = do_regrid(d2_raw, header2, hdr_temp)
-
-    else:
-        # HPBW 相同
-        print("HPBW are the same. Checking grids...")
-        
-        # 即使 HPBW 相同，如果形状不一致，或者都与模板不一致，都需要 Regrid
-        # 简单起见，强制两者都对齐到 temp
-        
-        if file1 == file_temp and d1_raw.shape == target_shape:
-            d1_final = d1_raw
-        else:
-            d1_final, _ = do_regrid(d1_raw, header1, hdr_temp)
-            
-        if file2 == file_temp and d2_raw.shape == target_shape:
-            d2_final = d2_raw
-        else:
-            d2_final, _ = do_regrid(d2_raw, header2, hdr_temp)
+    target = max(hpbw1, hpbw2) if hpbw1 is not None and hpbw2 is not None else None
+    d1_final = prepare(d1_raw, header1, hpbw1, target)
+    d2_final = prepare(d2_raw, header2, hpbw2, target)
 
     # 4. 最终形状检查
     if d1_final.shape != d2_final.shape:
         print(f"Critical Error: Shape mismatch after processing: {d1_final.shape} vs {d2_final.shape}")
         return []
     
-    if target_pix:
+    if target_pix is not None:
         wcs_temp = WCS(hdr_temp).celestial
         ctype_str = wcs_temp.wcs.ctype[0][-3:] # 获取坐标类型的后缀，例如 'RA---TAN' -> 'TAN'
         print(f"原始 WCS 轴类型: {ctype_str}")
@@ -373,6 +327,8 @@ def TTplot_all(region_file,
     if not file_list:
         print("Empty file_list.")
         return
+    if hpbw_list is None:
+        hpbw_list = [(None, None)] * len(file_list)
 
     # ------------------------------------------------
     # 2. Load reference grid & region masks

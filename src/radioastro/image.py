@@ -3,8 +3,7 @@ RadioAstro - image.py
 Spatial and structural manipulation of 2D/3D FITS files.
 """
 
-import warnings
-from typing import Union, List, Tuple
+from typing import Optional, Sequence, Union, List, Tuple
 import numpy as np
 
 from astropy.io import fits
@@ -12,27 +11,17 @@ from astropy.wcs import WCS
 from astropy.nddata import Cutout2D, block_reduce
 from astropy import units as u
 from astropy.coordinates import SkyCoord
-from astropy.utils.exceptions import AstropyWarning
 from astropy.convolution import convolve, convolve_fft, Gaussian2DKernel
 
 from reproject import reproject_interp
 from reproject.mosaicking import find_optimal_celestial_wcs, reproject_and_coadd
 from radio_beam import Beam, Beams
 
-# 引入你的内部工具 (假设这两个模块已经按照我们之前的讨论建立)
 from .log import logger
 from .utils import ensure_hdu
 from pathlib import Path
 from tqdm import tqdm
 
-import numpy as np
-from typing import Union
-from pathlib import Path
-from astropy.io import fits
-
-
-
-warnings.simplefilter('ignore', category=AstropyWarning)
 
 def flux_scale(data: np.ndarray, beam_old: Beam, beam_new: Beam) -> np.ndarray:
     """
@@ -174,55 +163,31 @@ def smooth_and_regrid(
     # ==========================================
     # 步骤 2: 执行平滑操作 (Convolving & Flux Scaling)
     # ==========================================
-    if n_dim == 2:
-        logger.debug("Executing 2D Convolving...")
-        current_beam = current_beams[0]
-        try:
-            convol_beam = target_beam.deconvolve(current_beam)
-            kernel = convol_beam.as_kernel(pix_scale)
-            smoothed_data = convolve_fft(data, kernel, preserve_nan=True)
-            if units.lower() == 'jy/beam':
-                smoothed_data = flux_scale(smoothed_data, current_beam, target_beam)
-        except ValueError as e:
-            logger.error(f"2D Convolving aborted: {e}")
-            raise e
+    if n_dim not in (2, 3):
+        raise ValueError("Expected a 2D image or a cube of 2D planes")
 
-    elif n_dim == 3:
-        n_channels = data.shape[0]
-        logger.debug(f"Executing 3D Convolving across {n_channels} channels...")
-        smoothed_data = np.zeros_like(data)
-        
-        # [性能优化]: 如果是 single 模式，提前在循环外计算因子和高斯核
-        if beam_mode == 'single':
-            current_beam = current_beams[0]
-            convol_beam = target_beam.deconvolve(current_beam)
-            kernel = convol_beam.as_kernel(pix_scale)
-            flux_factor = (target_beam.sr / current_beam.sr).decompose().value if units.lower() == 'jy/beam' else 1.0
+    def matching_kernel(beam):
+        if beam == target_beam:
+            return None
+        return target_beam.deconvolve(beam).as_kernel(pix_scale)
 
-        for chan in tqdm(range(n_channels), desc="Convolving channels"):
-            if np.isnan(data[chan]).all():
-                smoothed_data[chan] = data[chan]
-                continue
-            
-            if beam_mode == 'single':
-                # 直接使用外部计算好的核与因子，避免重复调用开销
-                smoothed_data[chan] = convolve_fft(data[chan], kernel, preserve_nan=True)
-                if units.lower() == 'jy/beam':
-                    smoothed_data[chan] *= flux_factor
-            else:
-                # multi 模式必须逐层计算
-                current_beam = current_beams[chan]
-                try:
-                    convol_beam = target_beam.deconvolve(current_beam)
-                    kernel = convol_beam.as_kernel(pix_scale)
-                except ValueError as e:
-                    logger.warning(f"Channel {chan} Convolving skipped: {e}")
-                    smoothed_data[chan] = data[chan]
-                    continue
-                
-                smoothed_data[chan] = convolve_fft(data[chan], kernel, preserve_nan=True)
-                if units.lower() == 'jy/beam':
-                    smoothed_data[chan] = flux_scale(smoothed_data[chan], current_beam, target_beam)
+    planes = data[None, ...] if n_dim == 2 else data
+    smoothed = np.empty(planes.shape, dtype=np.result_type(data.dtype, np.float32))
+    fixed = beam_mode == "single" or n_dim == 2
+    if fixed:
+        kernel = matching_kernel(current_beams[0])
+    for channel, plane in enumerate(planes):
+        beam = current_beams[channel]
+        if not fixed:
+            kernel = matching_kernel(beam)
+        if kernel is None or np.isnan(plane).all():
+            smoothed[channel] = plane
+            continue
+        result = convolve_fft(plane, kernel, preserve_nan=True)
+        if units.lower() == "jy/beam":
+            result = flux_scale(result, beam, target_beam)
+        smoothed[channel] = result
+    smoothed_data = smoothed[0] if n_dim == 2 else smoothed
 
     # ==========================================
     # 步骤 3: 重投影 (Reprojection) - 必须在维度恢复之前进行
@@ -489,25 +454,7 @@ def smooth_to_beam(hdu: fits.PrimaryHDU, target_beam: Beam) -> fits.PrimaryHDU:
     将 FITS 图像平滑到指定的目标分辨率（Target Beam）。
     自动计算反卷积核并执行 FFT 卷积。
     """
-    current_beam = Beam.from_fits_header(hdu.header)
-    
-    try:
-        # 计算需要额外平滑的高斯核
-        convol_beam = target_beam.deconvolve(current_beam)
-    except ValueError as e:
-        raise ValueError(f"目标波束 ({target_beam}) 小于当前波束 ({current_beam})，无法平滑！") from e
-
-    # 获取卷积核矩阵
-    pix_scale = WCS(hdu.header).proj_plane_pixel_scales()[0]
-    kernel = convol_beam.as_kernel(pix_scale)
-    
-    # 忽略边界效应导致的 NaN
-    smoothed_data = convolve_fft(hdu.data, kernel, preserve_nan=True)
-    
-    new_header = hdu.header.copy()
-    new_header = target_beam.attach_to_header(new_header)
-    
-    return fits.PrimaryHDU(data=smoothed_data, header=new_header)
+    return smooth_and_regrid(hdu, target_beam, units=hdu.header.get("BUNIT", ""))
 
 def align_and_smooth_to_template(hdu_in: fits.PrimaryHDU, 
                                  hdu_template: fits.PrimaryHDU) -> fits.PrimaryHDU:
@@ -534,7 +481,12 @@ def build_cube_from_list(fits_list: List[str],
     适用于将多个 RM-synthesis 频段的单通道图像整合成数据块。
     """
     # 以第一个文件为基准
-    base_hdu = fits.open(fits_list[0])[0]
+    frequencies = np.asarray(freq_list_hz, dtype=float)
+    if (not fits_list or frequencies.shape != (len(fits_list),)
+            or not np.all(np.isfinite(frequencies) & (frequencies > 0))
+            or not _is_linear_frequency_axis(frequencies)):
+        raise ValueError("Provide one positive, equally spaced frequency per image or use smooth_and_build_cube")
+    base_hdu = ensure_hdu(fits_list[0])
     base_wcs = WCS(base_hdu.header).celestial
     ny, nx = base_hdu.data.shape
     nz = len(fits_list)
@@ -565,13 +517,163 @@ def build_cube_from_list(fits_list: List[str],
             
     return fits.PrimaryHDU(data=cube_data, header=new_header)
 
+
+def _circular_common_beam(hdus: Sequence[fits.PrimaryHDU]) -> Beam:
+    """Return a conservative common beam that encloses every input beam.
+
+    A circular beam with a FWHM equal to the largest input major axis can be
+    safely reached from images with arbitrary beam position angles.  This is
+    intentionally more conservative than comparing BMAJ/BMIN independently:
+    the latter can fail to deconvolve for rotated elliptical beams.
+    """
+    beams = [Beam.from_fits_header(hdu.header) for hdu in hdus]
+    diameter = max(beam.major for beam in beams)
+    return Beam(major=diameter, minor=diameter, pa=0 * u.deg)
+
+
+def _is_linear_frequency_axis(frequencies_hz: np.ndarray) -> bool:
+    """Whether FITS linear WCS keywords can represent ``frequencies_hz``."""
+    if len(frequencies_hz) <= 1:
+        return True
+    increment = frequencies_hz[1] - frequencies_hz[0]
+    if increment == 0:
+        return False
+    expected = frequencies_hz[0] + increment * np.arange(len(frequencies_hz))
+    # FITS WCS is floating point; permit insignificant numerical rounding only.
+    tolerance_hz = max(abs(increment) * 1e-10, 1e-6)
+    return np.allclose(frequencies_hz, expected, rtol=0.0, atol=tolerance_hz)
+
+
+def smooth_and_build_cube(
+    inputs: Sequence[Union[str, Path, fits.PrimaryHDU, fits.HDUList]],
+    frequencies_hz: Sequence[float],
+    *,
+    target_beam: Optional[Beam] = None,
+    template_hdu: Optional[Union[str, Path, fits.PrimaryHDU, fits.HDUList]] = None,
+    size_arcmin: Optional[Tuple[float, float]] = None,
+    units: str = "Jy/beam",
+    output_file: Optional[Union[str, Path]] = None,
+    frequency_file: Optional[Union[str, Path]] = None,
+    overwrite: bool = False,
+) -> fits.HDUList:
+    """Smooth 2-D images to a common beam, regrid them, and form a FITS cube.
+
+    Parameters
+    ----------
+    inputs
+        Two-dimensional FITS images (paths or HDUs), one per frequency.
+    frequencies_hz
+        Frequency of every input plane in Hz, in the desired cube order.
+    target_beam
+        Common restoring beam.  If omitted, a safe circular beam based on the
+        largest input major axis is used.
+    template_hdu
+        Spatial WCS/grid for all planes.  Defaults to the first input image.
+    size_arcmin
+        Optional (height, width) of a central cutout in arcminutes. The centre
+        is the geometric centre of the template image. The cutout must fit.
+    output_file
+        Optional cube destination.  Existing files are protected unless
+        ``overwrite=True``.
+    frequency_file
+        Text destination for an irregular frequency list.  When omitted and
+        ``output_file`` is given, ``<cube>.frequencies.txt`` is created.
+
+    Notes
+    -----
+    A regular frequency list is encoded in the primary header's third WCS
+    axis.  An irregular list cannot be represented by FITS linear WCS, so the
+    primary header uses a ``CHANNEL`` axis and HDU 1 contains a ``FREQUENCY``
+    binary table.  In that case a plain-text frequency list is also written
+    when an output path is available.
+    """
+    if not inputs:
+        raise ValueError("At least one input image is required.")
+
+    frequencies = np.asarray(frequencies_hz, dtype=float)
+    if frequencies.ndim != 1 or len(frequencies) != len(inputs):
+        raise ValueError("frequencies_hz must be a one-dimensional value for every input image.")
+    if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
+        raise ValueError("frequencies_hz must contain positive finite values.")
+
+    source_hdus = [ensure_hdu(item) for item in inputs]
+    for index, hdu in enumerate(source_hdus):
+        if np.squeeze(hdu.data).ndim != 2:
+            raise ValueError(f"Input {index} is not a two-dimensional image after squeezing singleton axes.")
+
+    template = ensure_hdu(template_hdu) if template_hdu is not None else source_hdus[0]
+    if np.squeeze(template.data).ndim != 2:
+        raise ValueError("template_hdu must be a two-dimensional image after squeezing singleton axes.")
+    if size_arcmin is not None:
+        size = np.asarray(size_arcmin, dtype=float)
+        if size.shape != (2,) or not np.all(np.isfinite(size) & (size > 0)):
+            raise ValueError("size_arcmin must contain positive finite (height, width).")
+        template_data = np.squeeze(template.data)
+        ny, nx = template_data.shape
+        cutout = Cutout2D(template_data, ((nx - 1) / 2, (ny - 1) / 2),
+                          size * u.arcmin, wcs=WCS(template.header).celestial,
+                          mode='strict')
+        cut_header = template.header.copy()
+        cut_header.update(cutout.wcs.to_header())
+        template = fits.PrimaryHDU(data=cutout.data, header=cut_header)
+    beam = target_beam if target_beam is not None else _circular_common_beam(source_hdus)
+
+    planes = []
+    for hdu in source_hdus:
+        processed = smooth_and_regrid(hdu, beam, template_hdu=template, units=units)
+        planes.append(np.asarray(np.squeeze(processed.data), dtype=float))
+    cube_data = np.stack(planes)
+
+    header = WCS(template.header).celestial.to_header()
+    for key in ("BUNIT", "OBJECT", "TELESCOP", "INSTRUME", "EQUINOX", "RADESYS"):
+        if key in template.header:
+            header[key] = template.header[key]
+    header = beam.attach_to_header(header)
+    header["CRPIX3"] = 1.0
+
+    linear_frequency = _is_linear_frequency_axis(frequencies)
+    extensions = []
+    if linear_frequency:
+        header["CTYPE3"] = "FREQ"
+        header["CUNIT3"] = "Hz"
+        header["CRVAL3"] = float(frequencies[0])
+        header["CDELT3"] = float(frequencies[1] - frequencies[0]) if len(frequencies) > 1 else 1.0
+    else:
+        header["CTYPE3"] = "CHANNEL"
+        header["CUNIT3"] = ""
+        header["CRVAL3"] = 1.0
+        header["CDELT3"] = 1.0
+        extensions.append(fits.BinTableHDU.from_columns(
+            [fits.Column(name="FREQUENCY", format="D", unit="Hz", array=frequencies)],
+            name="FREQUENCY",
+        ))
+        if frequency_file is None and output_file is not None:
+            destination = Path(output_file)
+            frequency_file = destination.with_suffix(".frequencies.txt")
+
+    result = fits.HDUList([fits.PrimaryHDU(data=cube_data, header=header), *extensions])
+    if output_file is not None and Path(output_file).exists() and not overwrite:
+        raise FileExistsError(output_file)
+    if not linear_frequency and frequency_file is not None:
+        frequency_path = Path(frequency_file)
+        if frequency_path.exists() and not overwrite:
+            raise FileExistsError(frequency_path)
+    if output_file is not None:
+        result.writeto(output_file, overwrite=overwrite)
+    if not linear_frequency and frequency_file is not None:
+        frequency_path = Path(frequency_file)
+        frequency_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savetxt(frequency_path, frequencies, fmt="%.12g")
+
+    return result
+
 def make_mosaic(fits_list: List[str]) -> fits.PrimaryHDU:
     """
     将包含不同天区、存在重叠区域的 FITS 列表拼接成一张无缝全景图 (Mosaic)。
     此函数能自动寻找最优的投影中心和边界。
     """
     # 读取所有 HDU
-    hdus = [fits.open(f)[0] for f in fits_list]
+    hdus = [ensure_hdu(f) for f in fits_list]
     
     # 寻找最佳参考 WCS 和 Shape
     wcs_out, shape_out = find_optimal_celestial_wcs(hdus)
@@ -588,3 +690,31 @@ def make_mosaic(fits_list: List[str]) -> fits.PrimaryHDU:
             header_out[key] = base_header[key]
             
     return fits.PrimaryHDU(data=array, header=header_out)
+
+
+def beam_report(pattern, output):
+    output = Path(output)
+    import glob
+    import matplotlib.pyplot as plt
+    from astropy.io import fits
+    from radio_beam import Beam
+    files = sorted(glob.glob(pattern))
+    if not files:
+        raise FileNotFoundError(f"No FITS files match {pattern}")
+    if output.exists():
+        raise FileExistsError(output)
+    rows = []
+    for file in files:
+        header = fits.getheader(file)
+        beam = Beam.from_fits_header(header)
+        rows.append((header["CRVAL3"] / 1e6, beam.major.to_value("arcsec"), beam.minor.to_value("arcsec")))
+    rows.sort()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig, axis = plt.subplots()
+    axis.plot([r[0] for r in rows], [r[1] for r in rows], "o-", label="major")
+    axis.plot([r[0] for r in rows], [r[2] for r in rows], "x-", label="minor")
+    axis.set(xlabel="Frequency (MHz)", ylabel="Beam FWHM (arcsec)")
+    axis.legend()
+    fig.savefig(output, bbox_inches="tight")
+    plt.close(fig)
+    return rows

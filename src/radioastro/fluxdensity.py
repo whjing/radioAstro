@@ -25,38 +25,29 @@ def compute_Tb2Jy(freq, theta_unit):
 def compute_flux_density(fits_path, region_path, bkg_region_path=None, output_file=None, append=False,
                          beam_maj=None, beam_min=None, sys_err_frac=0.1, bkg_mean=None, bkg_rms=None):
     """
-    最全功能的通量提取函数：支持 2D/3D FITS，计算面积、背景扣除、支持不同单位，并输出每个频率通道的结果。
+    兼容接口。输入为每波束流量密度，输出沿用输入的流量单位，保留两位小数。
     """
     print(f"[INFO] Processing: {basename(fits_path)}")
 
-    hdu = fits.open(fits_path)[0]
-    header = hdu.header
-    data = np.squeeze(hdu.data).astype(np.float64) 
-    
-    # 2. 解析 WCS 和维度
-    w = WCS(header)
-    wcs_celestial = w.celestial
-    is_cube = (data.ndim == 3)
-    
-    # 解析频率轴
-    freq_axis = []
-    if is_cube:
-        # 寻找频率维度的索引 (通常是第3维，即 WCS 的第3个轴)
-        try:
-            n_freq = header['NAXIS3']
-            crval3 = header['CRVAL3']
-            cdelt3 = header.get('CDELT3', header.get('CD3_3', 1.0))
-            crpix3 = header['CRPIX3']
-            freq_axis = crval3 + (np.arange(n_freq) - (crpix3 - 1)) * cdelt3
-            print(f"[INFO] 识别为 3D 数据立方体，共 {n_freq} 个频率通道。")
-        except KeyError:
-            print("[WARN] 无法从 header 提取频率轴(NAXIS3/CRVAL3)，将退化为索引。")
-            freq_axis = np.arange(data.shape[0])
-    else:
-        # 对于 2D 图像，尝试在 header 中寻找中心频率
-        single_freq = header.get('RESTFRQ', header.get('CRVAL3', "N/A"))
-        freq_axis = [single_freq]
-        print(f"[INFO] 识别为 2D 图像，频率: {single_freq}")
+    from .cube_analysis import read_frequencies
+
+    with fits.open(fits_path) as hdul:
+        header = hdul[0].header
+        data = np.squeeze(hdul[0].data).astype(np.float64)
+        wcs_celestial = WCS(header, hdul).celestial
+        if data.ndim not in (2, 3):
+            raise ValueError("Expected a 2D image or a frequency cube")
+        is_cube = data.ndim == 3
+        if 'FREQUENCY' in hdul or header.get('CTYPE3', '').upper().startswith('FREQ'):
+            freq_axis = read_frequencies(hdul)
+        elif is_cube:
+            raise ValueError("Cube requires a frequency axis or FREQUENCY table")
+        else:
+            freq_axis = [header.get('RESTFRQ', header.get('CRVAL3', 'N/A'))]
+        if len(freq_axis) != (len(data) if is_cube else 1):
+            raise ValueError("Frequency count does not match the data")
+    if bkg_region_path and not os.path.isfile(bkg_region_path):
+        raise FileNotFoundError(bkg_region_path)
 
     # 3. Beam 信息与单位转换
     bmaj = header.get('BMAJ', beam_maj)
@@ -64,7 +55,7 @@ def compute_flux_density(fits_path, region_path, bkg_region_path=None, output_fi
     if not (bmaj and bmin):
         raise ValueError("[ERROR] FITS header无BMAJ/BMIN，且未手动提供 beam_maj/beam_min。")
         
-    beam_area_sr = 1.1331 * bmaj * bmin # in deg
+    beam_area_sr = np.pi / (4 * np.log(2)) * bmaj * bmin
     pixel_area_sr = np.abs(np.linalg.det(wcs_celestial.pixel_scale_matrix)) # in deg
     print(f"[INFO] Beam area: {beam_area_sr}, Pixel area: {pixel_area_sr}")
 
@@ -84,21 +75,11 @@ def compute_flux_density(fits_path, region_path, bkg_region_path=None, output_fi
     # 6. 遍历区域与频率提取通量
     for i, reg in enumerate(src_regions):
         # 提取区域名称
-        name = next((attr[1].strip("{}").strip() for attr in reg.attr[1] if attr[0] == 'text'), None)
+        name = reg.attr[1].get('text')
         region_label = name if name else f"region_{i}"
         print(f'{reg.coord_list} {reg.name} {region_label}')
         
-        # 解析区域几何尺寸
-        size_str, area_deg2 = "N/A", 0.0
-        if reg.name == 'circle':
-            area_deg2 = np.pi * reg.coord_list[2]**2
-            size_str = f"{reg.coord_list[2]*3600:.1f}\""
-        elif reg.name == 'ellipse':
-            area_deg2 = np.pi * reg.coord_list[2] * reg.coord_list[3]
-            size_str = f"{reg.coord_list[2]*3600:.1f}\"x{reg.coord_list[3]*3600:.1f}\""
-        elif reg.name == 'box':
-            area_deg2 = reg.coord_list[2] * reg.coord_list[3]
-            size_str = f"{reg.coord_list[2]*3600:.1f}\"x{reg.coord_list[3]*3600:.1f}\""
+        # 逐区域构建像素掩膜。
 
         # 获取空间 Mask
         src_mask = pyregion.ShapeList([reg]).get_mask(header=header_2d, shape=mask_shape)
@@ -117,46 +98,24 @@ def compute_flux_density(fits_path, region_path, bkg_region_path=None, output_fi
             
             # 源区统计
             src_values = data_slice[src_mask & np.isfinite(data_slice)]
-            src_values = np.nan_to_num(src_values, nan=np.nanmean(src_values))
             src_npix = len(src_values)
-            if src_npix == 0: continue
-            
-            if area_deg2 == 0.0: # Fallback 给非标准形状
-                area_deg2 = src_npix * ((u.sr.to(u.deg**2, pixel_area_sr)) if isinstance(pixel_area_sr, float) else pixel_area_sr.value)
-                size_str = "pixel-based"
-
+            if not src_npix:
+                continue
             src_sum = np.sum(src_values)
-
-            # 背景统计
-
-            if bkg_mask is not None:
-                bkg_values = data_slice[bkg_mask & np.isfinite(data_slice)]
-                if len(bkg_values) > 0:
-                    if bkg_mean is None:
-                        bkg_mean = np.mean(bkg_values)
-                        print(f"[INFO] 区域 {region_label} 频率 {freq_val}: 背景均值 = {bkg_mean:.4e}")
-                    else:
-                        print(f"[INFO] 区域 {region_label} 频率 {freq_val}: 使用预设背景均值 = {bkg_mean:.4e}")
-                    if bkg_rms is None:
-                        bkg_rms = np.std(bkg_values)
-                        print(f"[INFO] 区域 {region_label} 频率 {freq_val}: 背景 RMS = {bkg_rms:.4e}")
-                    else:
-                        print(f"[INFO] 区域 {region_label} 频率 {freq_val}: 使用预设背景 RMS = {bkg_rms:.4e}")
-                else:
-                    print(f"[WARN] 区域 {region_label} 频率 {freq_val}: 背景区域无有效像素，跳过背景扣除。")
-                    bkg_mean = 0.0
-                    bkg_rms = 0.0
-
-
-            src_sum_bgsub = np.sum(src_values - bkg_mean)
+            mean, rms = bkg_mean, bkg_rms
+            if bkg_mask is not None and (mean is None or rms is None):
+                background = data_slice[bkg_mask & np.isfinite(data_slice)]
+                if not len(background):
+                    raise ValueError(f"No valid background in region {i}, channel {k}")
+                if mean is None:
+                    mean = np.mean(background)
+                if rms is None:
+                    rms = np.std(background)
+            src_sum_bgsub = src_sum - src_npix * (0.0 if mean is None else mean)
             int_flux = src_sum * pixel_per_beam
             int_flux_bgsub = src_sum_bgsub * pixel_per_beam
             
-            # 误差计算
-            # 统计误差
-            print(f"[INFO] 区域 {region_label} 频率 {freq_val}: 统计误差 = {bkg_rms:.4e} * sqrt({src_npix})")
-            stat_error = bkg_rms * np.sqrt(src_npix) #* pixel_per_beam
-            print(stat_error)
+            stat_error = (0.0 if rms is None else rms) * np.sqrt(src_npix)
             # 校准误差
             sys_error = abs(int_flux_bgsub) * sys_err_frac
             

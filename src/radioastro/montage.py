@@ -22,7 +22,7 @@ def run_mosaic(input_files, output_base, workdir="temp_montage", keep_temp=False
         sys.exit(1)
 
     try:
-        from MontagePy.main import (mAdd, mBgExec, mBgModel, mDiffFitExec,
+        from MontagePy.main import (mAdd, mBgExec, mBgModel, mDiffExec, mFitExec,
                                     mImgtbl, mMakeHdr, mOverlaps, mProjExec)
     except ModuleNotFoundError as exc:
         raise SystemExit("Install the mosaic extra: pip install 'radioastro[mosaic]'") from exc
@@ -82,10 +82,13 @@ def run_mosaic(input_files, output_base, workdir="temp_montage", keep_temp=False
         rtn = mOverlaps("pimages.tbl", "diffs.tbl")
         print("mOverlaps:           " + str(rtn))
 
-        rtn = mDiffFitExec("projected", "diffs.tbl", "region.hdr", "diffs", "fits.tbl")
-        print("mDiffFitExec:        " + str(rtn))
+        # Separate calls avoid the inconsistent archive argument in MontagePy 2.2.
+        rtn = mDiffExec("projected", "diffs.tbl", "region.hdr", diffdir="diffs")
+        print("mDiffExec:           " + str(rtn))
+        rtn = mFitExec("diffs.tbl", "fits.tbl", diffdir="diffs")
+        print("mFitExec:            " + str(rtn))
 
-        rtn = mBgModel("pimages.tbl", "fits.tbl", "corrections.tbl")
+        rtn = mBgModel("pimages.tbl", "fits.tbl", "corrections.tbl", gap_dir="")
         print("mBgModel:            " + str(rtn))
 
         rtn = mBgExec("projected", "pimages.tbl", "corrections.tbl", "corrected")

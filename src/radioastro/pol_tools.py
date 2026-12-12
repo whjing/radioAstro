@@ -95,7 +95,7 @@ def update_beam(hdr, bmaj=None, bmin=None, bpa=None, bunit=None):
     hdr_new['BMIN'] = bmin
     hdr_new['BPA']  = bpa
     hdr_new['BUNIT'] = bunit
-    hdr.update(hdr_new)
+    hdr.update({key: value for key, value in hdr_new.items() if value is not None})
     return hdr
 
 

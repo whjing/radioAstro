@@ -8,45 +8,52 @@ from astropy.io import fits as pf
 
 
 def compute_pi_pa(data_q, data_u, sigma=None, bias_factor=1.2, nan2zero=False):
-    """计算 PI 和 PA"""
-    with np.errstate(divide='ignore', invalid='ignore'):
-        pi = np.sqrt(data_q**2 + data_u**2 - (bias_factor*sigma**2 if sigma else 0))
-        pa = np.rad2deg(0.5 * np.arctan2(data_u, data_q))
+    """Return linear polarization and position angle in degrees."""
+    q, u_data = np.asarray(data_q, dtype=float), np.asarray(data_u, dtype=float)
+    if q.shape != u_data.shape:
+        raise ValueError("Q and U must have the same shape")
+    noise = 0.0 if sigma is None else np.asarray(sigma, dtype=float)
+    with np.errstate(invalid='ignore'):
+        pi = np.sqrt(q**2 + u_data**2 - bias_factor * noise**2)
+        pa = np.rad2deg(0.5 * np.arctan2(u_data, q))
     if nan2zero:
         pi = np.nan_to_num(pi, nan=0.0)
     return pi, pa     
 
 def get_pi_pa(file_q, file_u, out_pi=None, out_pa=None, sigma=None, bias_factor=1.2):
-    """计算 PI 和 PA"""
-    with pf.open(file_q) as hq, pf.open(file_u) as hu:
-        dq, du, hdr = hq[0].data, hu[0].data, hq[0].header
-    pi, pa = compute_pi_pa(dq, du, sigma=sigma, bias_factor=bias_factor)
-    if out_pa is not None:
-        pf.writeto(out_pa, pa, hdr, overwrite=True)
-    if out_pi is not None:  
-        pf.writeto(out_pi, pi, hdr, overwrite=True)
+    """Compute PI/PA on matched Q/U grids, retaining frequency extensions."""
+    with fits.open(file_q) as hq, fits.open(file_u) as hu:
+        pi, pa = compute_pi_pa(hq[0].data, hu[0].data, sigma=sigma, bias_factor=bias_factor)
+        for path, values, kind in ((out_pi, pi, "PI"), (out_pa, pa, "PA")):
+            if path is None:
+                continue
+            header = hq[0].header.copy()
+            if kind == "PA":
+                header["BUNIT"] = "deg"
+            primary = fits.PrimaryHDU(values, header)
+            fits.HDUList([primary, *hq[1:]]).writeto(path, overwrite=True)
     return pi, pa
 
 
 
 
 def get_rm(f_pa_h, f_pa_l, freq_h, freq_l, out_rm):
-    """计算最小绝对值 RM"""
-    with pf.open(f_pa_h) as h_h, pf.open(f_pa_l) as h_l:
-        pa_h, pa_l, hdr = np.squeeze(h_h[0].data), np.squeeze(h_l[0].data), h_l[0].header
+    """Minimum-|RM| from PA maps in degrees. Supply frequency Quantities or legacy wavelengths in metres."""
+    def wavelength(value):
+        if isinstance(value, u.Quantity):
+            return value.to_value(u.m, equivalencies=u.spectral())
+        return float(value)
 
-    d_l2 = freq_h**2 - freq_l**2
-    r_diff = np.pi / np.abs(d_l2)
-    rm_0 = (np.deg2rad(pa_h) - np.deg2rad(pa_l)) / d_l2
-    
-    # 矢量化选取最小绝对值
-    stack = np.stack([rm_0, rm_0 + r_diff, rm_0 - r_diff])
-        # 在第0轴（三个候选值）上找到绝对值最小的索引
-    idx = np.argmin(np.abs(stack), axis=0)
-
-    # 使用高级索引直接提取结果
-    rows, cols = np.indices(rm_0.shape)
-    data_minabs = stack[idx, rows, cols]
+    high, low = wavelength(freq_h), wavelength(freq_l)
+    if not np.isfinite([high, low]).all() or min(high, low) <= 0 or high == low:
+        raise ValueError("Expected two distinct, positive wavelengths or frequency quantities")
+    pa_h = np.asarray(fits.getdata(f_pa_h), dtype=float)
+    pa_l, hdr = fits.getdata(f_pa_l, header=True)
+    if pa_h.shape != pa_l.shape:
+        raise ValueError("PA maps must have matching shapes")
+    delta = (pa_h - pa_l + 90) % 180 - 90
+    data_minabs = np.deg2rad(delta) / (high**2 - low**2)
+    hdr["BUNIT"] = "rad/m^2"
     pf.writeto(out_rm, data_minabs, hdr, overwrite=True)
     return data_minabs, hdr
 
@@ -100,29 +107,24 @@ def make_faraday_moment(
         data = np.squeeze(h[0].data).astype(float)
         hdr = h[0].header
 
-    # 计算 PI 和 PA
-    phi_axis = np.arange(1, hdr['NAXIS3'] + 1) * hdr['CDELT3'] + (hdr['CRVAL3'] - hdr['CRPIX3'] * hdr['CDELT3'])
-    print(f"Phi axis is from {phi_axis[0]:.2f} to {phi_axis[-1]:.2f} with step {hdr['CDELT3']:.2f}")
-    
-    # 设置噪声阈值（可调整）
-    noise_threshold = 3 * np.std(data, axis=0)  # 3σ 作为噪声水平
-    signal_mask = (np.abs(data) > noise_threshold)  # 仅计算信号区域
-
-    data_M0 = np.sum(data * signal_mask, axis=0) * hdr['CDELT3']
-    data_M1 = np.sum(data * phi_axis[:, None, None] * signal_mask, axis=0) / (data_M0 + 1e-6)  # 避免除零
-    data_M2 = np.sqrt(np.sum(data * (phi_axis[:, None, None] - data_M1) ** 2 * signal_mask, axis=0) / (data_M0 + 1e-6))
+    if data.ndim != 3:
+        raise ValueError("Expected a (Faraday depth, y, x) cube")
+    step = hdr['CDELT3']
+    phi = hdr['CRVAL3'] + (np.arange(len(data)) + 1 - hdr['CRPIX3']) * step
+    noise = np.nanstd(data, axis=0) if sigma is None else np.asarray(sigma, dtype=float)
+    weights = np.where(np.isfinite(data) & (data > 3 * noise), data, 0.)
+    total = weights.sum(axis=0)
+    data_M0 = total * abs(step)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        data_M1 = np.sum(weights * phi[:, None, None], axis=0) / total
+        data_M2 = np.sqrt(np.sum(weights * (phi[:, None, None] - data_M1)**2, axis=0) / total)
 
     def save_fits(data, header, filename, bunit):
-        new_header = header.copy()
-        new_header['NAXIS'] = 2  # 2D 数据
+        new_header = WCS(header).celestial.to_header()
+        for key in ("OBJECT", "BMAJ", "BMIN", "BPA"):
+            if key in header:
+                new_header[key] = header[key]
         new_header['BUNIT'] = bunit
-            # 删除频率轴相关关键字
-        for key in ['CTYPE3', 'CRVAL3', 'CRPIX3', 'CDELT3', 'CUNIT3', 'CROTA3',
-                    'NAXIS3']:
-            if key in new_header:
-                del new_header[key]
-
-        print(repr(new_header['*3*']))  # 调试用，检查是否成功删除了第三轴相关关键字
         fits.writeto(filename, data.astype(np.float32), new_header, overwrite=True, **kwargs)
         print(f"Saved: {filename}")
 
@@ -131,9 +133,9 @@ def make_faraday_moment(
     file_m1 = f"{file_moment_prefix}_M1.fits"
     file_m2 = f"{file_moment_prefix}_M2.fits"
 
-    save_fits(data_M0, hdr, file_m0, 'K rad/m^2')
+    save_fits(data_M0, hdr, file_m0, (hdr.get('BUNIT', '') + ' rad/m^2').strip())
     save_fits(data_M1, hdr, file_m1, 'rad/m^2')
-    save_fits(data_M2, hdr, file_m2, '(rad/m^2)^2')
+    save_fits(data_M2, hdr, file_m2, 'rad/m^2')
     if file_rm:
         data_dif = data_M1 - np.squeeze(fits.getdata(file_rm))  
         save_fits(data_dif, hdr, f"{file_moment_prefix}_RM-M1_diff.fits", 'rad/m^2')

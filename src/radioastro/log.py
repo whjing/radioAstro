@@ -6,8 +6,6 @@ import logging
 import sys
 from typing import Optional
 
-# 捕获 Python 的 warnings (比如 Astropy 经常报的 WCS 警告)
-logging.captureWarnings(True)
 
 def get_logger(
     name: str = "radioastro",
